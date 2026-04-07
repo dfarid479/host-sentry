@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<!--
+  Windows Scheduled Task — ensures host-sentry starts automatically at logon
+  even after WSL was shut down.
+
+  Import via: schtasks /Create /XML host-sentry-logon.xml /TN "host-sentry-autostart"
+  Or: Task Scheduler UI → Import Task
+-->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Starts the host-sentry security monitoring daemon inside WSL (kali-linux) at user logon.</Description>
+    <URI>\host-sentry-autostart</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <!-- Change to your Windows username -->
+      <UserId>dfaridhtu</UserId>
+      <Delay>PT30S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <!-- Change to your Windows username -->
+      <UserId>dfaridhtu</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>wsl.exe</Command>
+      <!-- Starts (or restarts) the systemd user service; falls back to direct script if systemd not enabled -->
+      <Arguments>-d kali-linux -u tpkali -- bash -c "systemctl --user start host-sentry 2>/dev/null || /mnt/c/Users/dfaridhtu/projects/host-sentry/scripts/start.sh"</Arguments>
+    </Exec>
+  </Actions>
+</Task>

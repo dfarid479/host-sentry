@@ -1,0 +1,20 @@
+[Unit]
+Description=host-sentry workstation security monitor
+After=network.target
+
+[Service]
+Type=simple
+User=tpkali
+WorkingDirectory=/mnt/c/Users/dfaridhtu/projects/host-sentry
+ExecStart=/mnt/c/Users/dfaridhtu/projects/host-sentry/venv/bin/python3 -m app.main
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=host-sentry
+
+# Keep env vars out of the unit file — source from .env
+EnvironmentFile=/mnt/c/Users/dfaridhtu/projects/host-sentry/.env
+
+[Install]
+WantedBy=default.target

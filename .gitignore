@@ -1,0 +1,21 @@
+# Secrets
+.env
+.env.win
+
+# Database and logs
+data/
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/

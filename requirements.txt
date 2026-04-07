@@ -1,0 +1,16 @@
+# host-sentry dependencies
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+pydantic>=2.7.0
+pydantic-settings>=2.2.1
+aiosqlite>=0.20.0
+aiofiles>=23.2.1
+aiohttp>=3.9.0
+apscheduler>=3.10.4
+watchdog>=4.0.0
+
+# Optional: AI triage — uncomment to enable
+# anthropic>=0.28.0
+
+# Optional: YARA scanning
+# yara-python>=4.5.0
