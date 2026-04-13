@@ -31,7 +31,7 @@ Specifically designed to detect:
 
 Live dashboard at `http://127.0.0.1:8765/dashboard` — polls every 30 seconds. Click any alert row to expand. Acknowledge directly from the browser (stores API key in localStorage).
 
-![dashboard screenshot placeholder](docs/dashboard.png)
+![dashboard screenshot placeholder](app/dashboard.png)
 
 ---
 
