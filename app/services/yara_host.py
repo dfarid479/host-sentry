@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Coroutine, List, Optional
 
 from app.config import settings
+from app.database import storage
 from app.models.schemas import Alert, AlertCategory, Severity
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,8 @@ def _load_rules() -> Optional[object]:
         return None
 
 
+_YARA_DEGRADATION_STATE_KEY = "yara.degradation_alerted"
+
 _CACHED_RULES = None
 
 
@@ -54,6 +57,30 @@ def _get_rules():
     if _CACHED_RULES is None:
         _CACHED_RULES = _load_rules()
     return _CACHED_RULES
+
+
+async def emit_degradation_alert(raise_alert: Callable[[Alert], Coroutine]) -> None:
+    """
+    Called once at startup. If yara-python is unavailable, raises a one-time
+    info alert so the dashboard shows the gap rather than silently doing nothing.
+    Deduped via state table so it doesn't re-fire on every restart.
+    """
+    if _YARA_AVAILABLE:
+        return
+    already = await storage.get_state(_YARA_DEGRADATION_STATE_KEY)
+    if already:
+        return
+    await raise_alert(Alert(
+        severity=Severity.info,
+        category=AlertCategory.yara,
+        title="YARA scanning disabled — yara-python not installed",
+        detail=(
+            "The yara-python package is not installed in this environment.\n"
+            "YARA scans will be skipped until it is available.\n"
+            "Install with: pip install yara-python"
+        ),
+    ))
+    await storage.set_state(_YARA_DEGRADATION_STATE_KEY, "1")
 
 
 def _collect_scan_paths() -> List[Path]:

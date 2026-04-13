@@ -20,11 +20,15 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.config import settings
 from app.database import storage
 from app.models.schemas import Alert
+
+_LAST_RUN_KEY_PREFIX = "last_run_"
 from app.services import (
     ai_triage,
+    auth_monitor,
     claude_audit,
     integrity_watcher,
     notifier,
+    persistence_watcher,
     process_watcher,
     secret_scanner,
     yara_host,
@@ -41,6 +45,8 @@ last_runs: dict = {
     "process_check": None,
     "claude_audit": None,
     "yara_scan": None,
+    "persistence_check": None,
+    "auth_monitor": None,
 }
 
 
@@ -81,59 +87,63 @@ def _make_counting_raiser():
 
 # ── Job functions ─────────────────────────────────────────────────────────────
 
+async def _run_job(name: str, run_fn, summary_label: str) -> None:
+    """Shared wrapper: counts alerts, persists last_run, records scan_jobs row."""
+    job_id = await storage.start_scan_job(name)
+    raise_fn, get_count, get_highest = _make_counting_raiser()
+    try:
+        await run_fn(raise_fn)
+        last_runs[name] = datetime.utcnow()
+        await storage.set_state(_LAST_RUN_KEY_PREFIX + name, last_runs[name].isoformat())
+        await storage.finish_scan_job(job_id, get_count())
+        await notifier.notify_scan_summary(summary_label, get_count(), get_highest())
+    except Exception as e:
+        logger.error("%s failed: %s", summary_label, e)
+        await storage.finish_scan_job(job_id, get_count(), status="failed", error=str(e))
+
+
 async def job_integrity_check() -> None:
     logger.info("Running scheduled integrity check")
-    try:
-        raise_fn, get_count, get_highest = _make_counting_raiser()
-        await integrity_watcher.run_integrity_check(raise_fn)
-        last_runs["integrity"] = datetime.utcnow()
-        await notifier.notify_scan_summary("Integrity", get_count(), get_highest())
-    except Exception as e:
-        logger.error("Integrity check failed: %s", e)
+    await _run_job("integrity", integrity_watcher.run_integrity_check, "Integrity")
 
 
 async def job_secret_scan() -> None:
     logger.info("Running scheduled secret scan")
-    try:
-        raise_fn, get_count, get_highest = _make_counting_raiser()
-        await secret_scanner.run_secret_scan(raise_fn)
-        last_runs["secret_scan"] = datetime.utcnow()
-        await notifier.notify_scan_summary("Secret Scan", get_count(), get_highest())
-    except Exception as e:
-        logger.error("Secret scan failed: %s", e)
+    await _run_job("secret_scan", secret_scanner.run_secret_scan, "Secret Scan")
 
 
 async def job_process_check() -> None:
     logger.info("Running scheduled process check")
-    try:
-        raise_fn, get_count, get_highest = _make_counting_raiser()
-        await process_watcher.run_process_check(raise_fn)
-        last_runs["process_check"] = datetime.utcnow()
-        await notifier.notify_scan_summary("Process Check", get_count(), get_highest())
-    except Exception as e:
-        logger.error("Process check failed: %s", e)
+    await _run_job("process_check", process_watcher.run_process_check, "Process Check")
 
 
 async def job_claude_audit() -> None:
     logger.info("Running scheduled Claude audit")
-    try:
-        raise_fn, get_count, get_highest = _make_counting_raiser()
-        await claude_audit.run_claude_audit(raise_fn)
-        last_runs["claude_audit"] = datetime.utcnow()
-        await notifier.notify_scan_summary("Claude Audit", get_count(), get_highest())
-    except Exception as e:
-        logger.error("Claude audit failed: %s", e)
+    await _run_job("claude_audit", claude_audit.run_claude_audit, "Claude Audit")
 
 
 async def job_yara_scan() -> None:
     logger.info("Running scheduled YARA scan")
+    await _run_job("yara_scan", yara_host.run_yara_scan, "YARA Scan")
+
+
+async def job_persistence_check() -> None:
+    logger.info("Running scheduled persistence check")
+    await _run_job("persistence_check", persistence_watcher.run_persistence_check, "Persistence Check")
+
+
+async def job_auth_monitor() -> None:
+    logger.info("Running scheduled auth monitor")
+    await _run_job("auth_monitor", auth_monitor.run_auth_monitor, "Auth Monitor")
+
+
+async def job_db_purge() -> None:
+    logger.info("Running weekly DB purge")
     try:
-        raise_fn, get_count, get_highest = _make_counting_raiser()
-        await yara_host.run_yara_scan(raise_fn)
-        last_runs["yara_scan"] = datetime.utcnow()
-        await notifier.notify_scan_summary("YARA Scan", get_count(), get_highest())
+        deleted = await storage.purge_old_alerts(settings.alert_retention_days)
+        logger.info("DB purge: deleted %d acknowledged alerts older than %d days", deleted, settings.alert_retention_days)
     except Exception as e:
-        logger.error("YARA scan failed: %s", e)
+        logger.error("DB purge failed: %s", e)
 
 
 # ── Scheduler lifecycle ───────────────────────────────────────────────────────
@@ -172,7 +182,36 @@ def get_scheduler() -> AsyncIOScheduler:
             id="yara_scan",
             replace_existing=True,
         )
+        _scheduler.add_job(
+            job_db_purge,
+            trigger=IntervalTrigger(weeks=1),
+            id="db_purge",
+            replace_existing=True,
+        )
+        _scheduler.add_job(
+            job_persistence_check,
+            trigger=IntervalTrigger(seconds=settings.persistence_check_interval_seconds),
+            id="persistence_check",
+            replace_existing=True,
+        )
+        _scheduler.add_job(
+            job_auth_monitor,
+            trigger=IntervalTrigger(seconds=settings.auth_monitor_interval_seconds),
+            id="auth_monitor",
+            replace_existing=True,
+        )
     return _scheduler
+
+
+async def load_last_runs_from_db() -> None:
+    """Restore last_runs from the persistent state table on startup."""
+    for key in last_runs:
+        stored = await storage.get_state(_LAST_RUN_KEY_PREFIX + key)
+        if stored:
+            try:
+                last_runs[key] = datetime.fromisoformat(stored)
+            except ValueError:
+                pass
 
 
 JOB_MAP = {
@@ -181,4 +220,6 @@ JOB_MAP = {
     "process": job_process_check,
     "claude": job_claude_audit,
     "yara": job_yara_scan,
+    "persistence": job_persistence_check,
+    "auth": job_auth_monitor,
 }

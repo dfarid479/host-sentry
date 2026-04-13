@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     raw         TEXT,
     ai_classification TEXT,
     ai_reasoning TEXT,
-    acknowledged INTEGER NOT NULL DEFAULT 0
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    suppressed_until TEXT
 );
 
 CREATE TABLE IF NOT EXISTS integrity_baseline (
@@ -77,6 +78,13 @@ async def init_db() -> None:
     Path(_db()).parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(_db()) as db:
         await db.executescript(CREATE_TABLES)
+        # Migration: add suppressed_until column if not present (idempotent)
+        try:
+            await db.execute("ALTER TABLE alerts ADD COLUMN suppressed_until TEXT")
+            await db.commit()
+            logger.info("Migrated alerts table: added suppressed_until column")
+        except Exception:
+            pass  # column already exists
         await db.commit()
     logger.info("Database initialised at %s", _db())
 
@@ -109,6 +117,7 @@ async def get_alerts(
     unacknowledged_only: bool = False,
     category: Optional[AlertCategory] = None,
     severity: Optional[Severity] = None,
+    search: Optional[str] = None,
     limit: int = 100,
 ) -> List[Alert]:
     conditions = []
@@ -121,6 +130,10 @@ async def get_alerts(
     if severity:
         conditions.append("severity = ?")
         params.append(severity.value)
+    if search:
+        conditions.append("(title LIKE ? OR detail LIKE ?)")
+        term = f"%{search}%"
+        params.extend([term, term])
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     params.append(limit)
     async with aiosqlite.connect(_db()) as db:
@@ -149,7 +162,25 @@ async def acknowledge_alerts(ids: List[int]) -> None:
         await db.commit()
 
 
+async def suppress_alerts(ids: List[int], until: datetime) -> None:
+    """Set suppressed_until on a list of alert IDs."""
+    async with aiosqlite.connect(_db()) as db:
+        await db.execute(
+            f"UPDATE alerts SET suppressed_until=? WHERE id IN ({','.join('?' * len(ids))})",
+            [until.isoformat()] + ids,
+        )
+        await db.commit()
+
+
+async def acknowledge_all_alerts() -> int:
+    async with aiosqlite.connect(_db()) as db:
+        cur = await db.execute("UPDATE alerts SET acknowledged = 1 WHERE acknowledged = 0")
+        await db.commit()
+        return cur.rowcount
+
+
 def _row_to_alert(row: aiosqlite.Row) -> Alert:
+    sup = row["suppressed_until"] if "suppressed_until" in row.keys() else None
     return Alert(
         id=row["id"],
         ts=datetime.fromisoformat(row["ts"]),
@@ -161,6 +192,7 @@ def _row_to_alert(row: aiosqlite.Row) -> Alert:
         ai_classification=row["ai_classification"],
         ai_reasoning=row["ai_reasoning"],
         acknowledged=bool(row["acknowledged"]),
+        suppressed_until=datetime.fromisoformat(sup) if sup else None,
     )
 
 
@@ -233,6 +265,87 @@ async def windows_finding_exists(title: str, within_hours: int = 24) -> bool:
             (title, cutoff),
         )
         return await cur.fetchone() is not None
+
+
+# ── Scan job log ─────────────────────────────────────────────────────────────
+
+async def start_scan_job(job: str) -> int:
+    """Insert a running scan_jobs row and return its id."""
+    async with aiosqlite.connect(_db()) as db:
+        cur = await db.execute(
+            "INSERT INTO scan_jobs (job, started_at, status) VALUES (?,?,?)",
+            (job, datetime.utcnow().isoformat(), "running"),
+        )
+        await db.commit()
+        return cur.lastrowid
+
+
+async def finish_scan_job(job_id: int, alerts_raised: int, status: str = "completed", error: str = None) -> None:
+    async with aiosqlite.connect(_db()) as db:
+        await db.execute(
+            "UPDATE scan_jobs SET finished_at=?, alerts_raised=?, status=?, error=? WHERE id=?",
+            (datetime.utcnow().isoformat(), alerts_raised, status, error, job_id),
+        )
+        await db.commit()
+
+
+async def get_alert_by_id(alert_id: int) -> Optional[Alert]:
+    async with aiosqlite.connect(_db()) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM alerts WHERE id=?", (alert_id,))
+        row = await cur.fetchone()
+    return _row_to_alert(row) if row else None
+
+
+async def get_alert_trend(hours: int = 24) -> dict:
+    """Return alert counts by severity for the last `hours` hours."""
+    from datetime import timezone, timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    async with aiosqlite.connect(_db()) as db:
+        cur = await db.execute(
+            "SELECT severity, COUNT(*) FROM alerts WHERE ts > ? GROUP BY severity", (cutoff,)
+        )
+        rows = await cur.fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+async def get_daily_counts(days: int = 7) -> list:
+    """Return per-day per-category alert counts for the last `days` days.
+    Returns list of {date, category, count} dicts.
+    """
+    from datetime import timezone, timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    async with aiosqlite.connect(_db()) as db:
+        cur = await db.execute(
+            """SELECT substr(ts, 1, 10) as day, category, COUNT(*) as cnt
+               FROM alerts WHERE ts > ?
+               GROUP BY day, category ORDER BY day""",
+            (cutoff,),
+        )
+        rows = await cur.fetchall()
+    return [{"date": r[0], "category": r[1], "count": r[2]} for r in rows]
+
+
+async def purge_old_alerts(older_than_days: int) -> int:
+    """Delete acknowledged alerts older than `older_than_days`. Returns count deleted."""
+    from datetime import timezone, timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).isoformat()
+    async with aiosqlite.connect(_db()) as db:
+        cur = await db.execute(
+            "DELETE FROM alerts WHERE acknowledged = 1 AND ts < ?", (cutoff,)
+        )
+        await db.commit()
+        return cur.rowcount
+
+
+async def get_scan_jobs(limit: int = 50) -> list:
+    async with aiosqlite.connect(_db()) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM scan_jobs ORDER BY started_at DESC LIMIT ?", (limit,)
+        )
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
 
 
 # ── State KV store ────────────────────────────────────────────────────────────

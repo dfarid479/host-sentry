@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Coroutine, List, Optional
 
@@ -26,6 +28,52 @@ from app.database import storage
 from app.models.schemas import Alert, AlertCategory, IntegrityRecord, Severity
 
 logger = logging.getLogger(__name__)
+
+_INTEGRITY_DEDUP_HOURS = 24
+
+
+def _dedup_key(path_str: str, event: str) -> str:
+    raw = f"{path_str}:{event}"
+    return "integrity_alerted." + hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+async def _should_suppress(path_str: str, event: str) -> bool:
+    """Return True if we already alerted on this path+event within the dedup window."""
+    key = _dedup_key(path_str, event)
+    val = await storage.get_state(key)
+    if not val:
+        return False
+    try:
+        last = datetime.fromisoformat(val)
+        return (datetime.utcnow() - last) < timedelta(hours=_INTEGRITY_DEDUP_HOURS)
+    except ValueError:
+        return False
+
+
+async def _record_alerted(path_str: str, event: str) -> None:
+    await storage.set_state(_dedup_key(path_str, event), datetime.utcnow().isoformat())
+
+
+def _mcp_json_diff(path: Path) -> str:
+    """
+    Read the current .mcp.json and return a human-readable summary of its
+    server entries. Called after a hash change is detected so we show what
+    the file now contains rather than a raw hash comparison.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        servers = data.get("mcpServers", data.get("servers", {}))
+        if not servers:
+            return "  (no mcpServers keys found)"
+        lines = [f"  Current mcpServers ({len(servers)} entries):"]
+        for name, cfg in servers.items():
+            cmd = cfg.get("command", "")
+            args = " ".join(str(a) for a in cfg.get("args", []))
+            lines.append(f"  + {name}: {cmd} {args}".rstrip())
+        return "\n".join(lines)
+    except Exception as e:
+        return f"  (could not parse .mcp.json: {e})"
+
 
 # Files that warrant real-time (inotify) watching, not just scheduled polling
 REALTIME_WATCH_GLOBS = [
@@ -100,7 +148,7 @@ async def run_integrity_check(
         if path_str not in baseline:
             # New file
             await storage.upsert_baseline(record)
-            if not seed_only:
+            if not seed_only and not await _should_suppress(path_str, "created"):
                 alert = Alert(
                     severity=Severity.high,
                     category=AlertCategory.integrity,
@@ -109,23 +157,28 @@ async def run_integrity_check(
                     raw={"path": path_str, "sha256": digest, "event": "created"},
                 )
                 await raise_alert(alert)
+                await _record_alerted(path_str, "created")
                 alerts_raised += 1
         else:
             old = baseline[path_str]
             if old.sha256 != digest:
                 await storage.upsert_baseline(record)
-                if not seed_only:
+                if not seed_only and not await _should_suppress(path_str, "modified"):
                     severity = _severity_for_path(path)
+                    detail_lines = [
+                        f"Path: {path_str}",
+                        f"Old SHA256: {old.sha256}",
+                        f"New SHA256: {digest}",
+                        f"Size change: {old.size} → {stat.st_size} bytes",
+                    ]
+                    if path.name == ".mcp.json":
+                        detail_lines.append("")
+                        detail_lines.append(_mcp_json_diff(path))
                     alert = Alert(
                         severity=severity,
                         category=AlertCategory.integrity,
                         title=f"File modified: {path.name}",
-                        detail=(
-                            f"Path: {path_str}\n"
-                            f"Old SHA256: {old.sha256}\n"
-                            f"New SHA256: {digest}\n"
-                            f"Size change: {old.size} → {stat.st_size} bytes"
-                        ),
+                        detail="\n".join(detail_lines),
                         raw={
                             "path": path_str,
                             "old_sha256": old.sha256,
@@ -134,6 +187,7 @@ async def run_integrity_check(
                         },
                     )
                     await raise_alert(alert)
+                    await _record_alerted(path_str, "modified")
                     alerts_raised += 1
             else:
                 # Unchanged — refresh mtime in baseline silently
@@ -150,15 +204,17 @@ async def run_integrity_check(
                 )
                 if under_root:
                     await storage.delete_baseline_entry(path_str)
-                    alert = Alert(
-                        severity=Severity.high,
-                        category=AlertCategory.integrity,
-                        title=f"Watched file deleted: {Path(path_str).name}",
-                        detail=f"Path: {path_str}\nLast known SHA256: {old_record.sha256}",
-                        raw={"path": path_str, "event": "deleted"},
-                    )
-                    await raise_alert(alert)
-                    alerts_raised += 1
+                    if not await _should_suppress(path_str, "deleted"):
+                        alert = Alert(
+                            severity=Severity.high,
+                            category=AlertCategory.integrity,
+                            title=f"Watched file deleted: {Path(path_str).name}",
+                            detail=f"Path: {path_str}\nLast known SHA256: {old_record.sha256}",
+                            raw={"path": path_str, "event": "deleted"},
+                        )
+                        await raise_alert(alert)
+                        await _record_alerted(path_str, "deleted")
+                        alerts_raised += 1
 
     if seed_only:
         logger.info("Integrity baseline seeded: %d files", len(current_paths))

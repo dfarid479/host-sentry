@@ -3,9 +3,10 @@
   Windows Scheduled Task — runs host-sentry Windows companion scan hourly.
 
   Import via (Windows PowerShell, as your user):
-    schtasks /Create /XML "\\wsl$\kali-linux\mnt\c\Users\dfaridhtu\projects\host-sentry\windows-scan-task.xml" /TN "host-sentry-windows-scan"
+    schtasks /Create /XML "C:\Users\dfaridhtu\projects\host-sentry\windows-scan-task.xml" /TN "host-sentry-windows-scan"
 
   Or Task Scheduler UI: Action -> Import Task
+  Note: use the C:\ path directly — \\wsl$\...\mnt\c is circular and will be denied.
 -->
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -31,7 +32,7 @@
     <Principal id="Author">
       <UserId>dfaridhtu</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
+      <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -43,7 +44,7 @@
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
-    <Hidden>true</Hidden>
+    <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>

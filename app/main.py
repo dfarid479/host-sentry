@@ -25,16 +25,18 @@ from app.database import storage
 from app.models.schemas import (
     Alert,
     AlertAckRequest,
+    AlertSuppressRequest,
     AlertCategory,
     HealthResponse,
     ScanJobResult,
     ScanRequest,
     Severity,
 )
-from app.scheduler import JOB_MAP, get_scheduler, last_runs
+from app.scheduler import JOB_MAP, get_scheduler, last_runs, load_last_runs_from_db
 from app.services import notifier
 from app.services.ai_triage import triage_alert
 from app.services.integrity_watcher import RealtimeWatcher, run_integrity_check
+from app.services.yara_host import emit_degradation_alert as yara_emit_degradation
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,6 +66,7 @@ async def lifespan(app: FastAPI):
     global _realtime_watcher
 
     await storage.init_db()
+    await load_last_runs_from_db()
 
     from app.database.storage import get_baseline
     baseline = await get_baseline()
@@ -72,6 +75,8 @@ async def lifespan(app: FastAPI):
         await run_integrity_check(_raise_alert, seed_only=True)
     else:
         logger.info("Integrity baseline loaded: %d files", len(baseline))
+
+    await yara_emit_degradation(_raise_alert)
 
     scheduler = get_scheduler()
     scheduler.start()
@@ -112,15 +117,43 @@ app = FastAPI(title="host-sentry", version="1.0.0", lifespan=lifespan)
 async def health() -> HealthResponse:
     total = await storage.count_alerts()
     unacked = await storage.count_alerts(unacknowledged_only=True)
+
+    # Determine if any scheduled job is overdue (last run > 2× its interval ago).
+    # Jobs with no run yet are only flagged overdue after 2× their interval has
+    # elapsed since service start — they haven't had a chance to run yet.
+    now = datetime.utcnow()
+    uptime = time.monotonic() - _start_time
+    overdue = []
+    job_intervals = {
+        "integrity":          settings.integrity_interval_seconds,
+        "secret_scan":        settings.secret_scan_interval_seconds,
+        "process_check":      settings.process_check_interval_seconds,
+        "claude_audit":       settings.claude_audit_interval_seconds,
+        "yara_scan":          settings.yara_scan_interval_seconds,
+        "persistence_check":  settings.persistence_check_interval_seconds,
+        "auth_monitor":       settings.auth_monitor_interval_seconds,
+    }
+    for job_key, interval in job_intervals.items():
+        last = last_runs.get(job_key)
+        if last is None:
+            if uptime > interval * 2:
+                overdue.append(job_key)
+        else:
+            elapsed = (now - last).total_seconds()
+            if elapsed > interval * 2:
+                overdue.append(job_key)
+
+    status = "degraded" if overdue else "ok"
     return HealthResponse(
-        status="ok",
-        uptime_seconds=round(time.monotonic() - _start_time, 1),
+        status=status,
+        uptime_seconds=round(uptime, 1),
         last_integrity_check=last_runs["integrity"],
         last_secret_scan=last_runs["secret_scan"],
         last_process_check=last_runs["process_check"],
         last_yara_scan=last_runs["yara_scan"],
         total_alerts=total,
         unacknowledged_alerts=unacked,
+        overdue_jobs=overdue,
     )
 
 
@@ -144,20 +177,78 @@ async def dashboard_data():
     total = await storage.count_alerts()
     unacked = await storage.count_alerts(unacknowledged_only=True)
     recent = await storage.get_alerts(unacknowledged_only=True, limit=50)
-    all_recent = await storage.get_alerts(limit=20)
+    all_recent = await storage.get_alerts(limit=50)
+
+    # Pull next_run_time from APScheduler for each job
+    sched = get_scheduler()
+    job_id_map = {
+        "integrity": "integrity_check",
+        "secret_scan": "secret_scan",
+        "process_check": "process_check",
+        "yara_scan": "yara_scan",
+    }
+    next_run_times: dict = {}
+    for lr_key, job_id in job_id_map.items():
+        job = sched.get_job(job_id)
+        if job and job.next_run_time:
+            next_run_times[lr_key] = job.next_run_time.isoformat()
+        else:
+            next_run_times[lr_key] = None
+
+    # Reuse overdue logic from /health
+    now_dt = datetime.utcnow()
+    uptime_s = time.monotonic() - _start_time
+    job_intervals_map = {
+        "integrity":         settings.integrity_interval_seconds,
+        "secret_scan":       settings.secret_scan_interval_seconds,
+        "process_check":     settings.process_check_interval_seconds,
+        "claude_audit":      settings.claude_audit_interval_seconds,
+        "yara_scan":         settings.yara_scan_interval_seconds,
+        "persistence_check": settings.persistence_check_interval_seconds,
+        "auth_monitor":      settings.auth_monitor_interval_seconds,
+    }
+    overdue_jobs = []
+    for jk, iv in job_intervals_map.items():
+        last = last_runs.get(jk)
+        if last is None:
+            if uptime_s > iv * 2:
+                overdue_jobs.append(jk)
+        elif (now_dt - last).total_seconds() > iv * 2:
+            overdue_jobs.append(jk)
+
+    # Alert trend (last 24h by severity)
+    trend_24h = await storage.get_alert_trend(hours=24)
+
+    # Windows companion heartbeat status
+    hb_val = await storage.get_state(_WINDOWS_HEARTBEAT_KEY)
+    if not hb_val:
+        windows_hb = {"status": "never", "last_heartbeat": None, "stale": True}
+    else:
+        try:
+            hb_last = datetime.fromisoformat(hb_val)
+            hb_stale = (now_dt - hb_last).total_seconds() > _WINDOWS_HEARTBEAT_STALE_HOURS * 3600
+            windows_hb = {"status": "stale" if hb_stale else "ok", "last_heartbeat": hb_val, "stale": hb_stale}
+        except ValueError:
+            windows_hb = {"status": "error", "last_heartbeat": hb_val, "stale": True}
 
     return {
-        "status": "ok",
-        "uptime_seconds": round(time.monotonic() - _start_time, 1),
+        "status": "degraded" if overdue_jobs else "ok",
+        "uptime_seconds": round(uptime_s, 1),
         "last_runs": {k: (v.isoformat() if v else None) for k, v in last_runs.items()},
+        "next_run_times": next_run_times,
+        "overdue_jobs": overdue_jobs,
+        "windows_heartbeat": windows_hb,
+        "trend_24h": trend_24h,
         "total_alerts": total,
         "unacknowledged_alerts": unacked,
         "scan_intervals": {
-            "integrity": settings.integrity_interval_seconds,
-            "secret_scan": settings.secret_scan_interval_seconds,
-            "process_check": settings.process_check_interval_seconds,
-            "claude_audit": settings.claude_audit_interval_seconds,
-            "yara_scan": settings.yara_scan_interval_seconds,
+            "integrity":         settings.integrity_interval_seconds,
+            "secret_scan":       settings.secret_scan_interval_seconds,
+            "process_check":     settings.process_check_interval_seconds,
+            "claude_audit":      settings.claude_audit_interval_seconds,
+            "yara_scan":         settings.yara_scan_interval_seconds,
+            "persistence_check": settings.persistence_check_interval_seconds,
+            "auth_monitor":      settings.auth_monitor_interval_seconds,
         },
         "unacked_alerts": [
             {
@@ -169,8 +260,10 @@ async def dashboard_data():
                 "detail": a.detail,
                 "ai_classification": a.ai_classification,
                 "ai_reasoning": a.ai_reasoning,
+                "suppressed_until": a.suppressed_until.isoformat() if a.suppressed_until else None,
             }
             for a in recent
+            if not (a.suppressed_until and a.suppressed_until > now_dt)
         ],
         "recent_all": [
             {
@@ -209,6 +302,54 @@ async def ack_alerts(req: AlertAckRequest) -> dict:
     return {"acknowledged": len(req.alert_ids)}
 
 
+@app.post("/alerts/suppress", dependencies=[Depends(_verify_token)])
+async def suppress_alerts(req: AlertSuppressRequest) -> dict:
+    from datetime import timedelta
+    until = datetime.utcnow() + timedelta(hours=req.hours)
+    await storage.suppress_alerts(req.alert_ids, until)
+    return {"suppressed": len(req.alert_ids), "until": until.isoformat()}
+
+
+@app.post("/alerts/ack-all", dependencies=[Depends(_verify_token)])
+async def ack_all_alerts() -> dict:
+    count = await storage.acknowledge_all_alerts()
+    return {"acknowledged": count}
+
+
+@app.get("/history")
+async def history_data(
+    search: Optional[str] = None,
+    severity: Optional[Severity] = None,
+    category: Optional[AlertCategory] = None,
+    limit: int = 50,
+):
+    """Unauthenticated history endpoint with search and pagination support."""
+    limit = min(limit, 500)  # cap at 500 to avoid huge payloads
+    alerts = await storage.get_alerts(
+        search=search,
+        severity=severity,
+        category=category,
+        limit=limit,
+    )
+    total = await storage.count_alerts()
+    return {
+        "total_alerts": total,
+        "returned": len(alerts),
+        "limit": limit,
+        "alerts": [
+            {
+                "id": a.id,
+                "ts": a.ts.isoformat(),
+                "severity": a.severity.value,
+                "category": a.category.value,
+                "title": a.title,
+                "acknowledged": a.acknowledged,
+            }
+            for a in alerts
+        ],
+    }
+
+
 # ── Scans ─────────────────────────────────────────────────────────────────────
 
 @app.post("/scan/{job}", dependencies=[Depends(_verify_token)])
@@ -237,11 +378,83 @@ async def trigger_scan(job: str, req: Optional[ScanRequest] = None) -> ScanJobRe
     return result
 
 
+@app.get("/alerts/daily-counts")
+async def daily_counts(days: int = 7):
+    """Per-day per-category alert counts for the last N days."""
+    days = min(days, 30)
+    rows = await storage.get_daily_counts(days=days)
+    trend_1h = await storage.get_alert_trend(hours=1)
+    trend_24h = await storage.get_alert_trend(hours=24)
+    return {"daily": rows, "trend_1h": trend_1h, "trend_24h": trend_24h}
+
+
+@app.get("/alerts/{alert_id}")
+async def get_alert(alert_id: int):
+    """Fetch full detail for a single alert (for history row expand)."""
+    alert = await storage.get_alert_by_id(alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    return {
+        "id": alert.id,
+        "ts": alert.ts.isoformat(),
+        "severity": alert.severity.value,
+        "category": alert.category.value,
+        "title": alert.title,
+        "detail": alert.detail,
+        "ai_classification": alert.ai_classification,
+        "ai_reasoning": alert.ai_reasoning,
+        "acknowledged": alert.acknowledged,
+    }
+
+
+@app.post("/db/purge", dependencies=[Depends(_verify_token)])
+async def trigger_purge() -> dict:
+    """Immediately purge acknowledged alerts older than the configured retention period."""
+    deleted = await storage.purge_old_alerts(settings.alert_retention_days)
+    return {"deleted": deleted, "retention_days": settings.alert_retention_days}
+
+
+@app.get("/scan-history")
+async def scan_history(limit: int = 50) -> dict:
+    """Recent scan job runs — no auth required (read-only, no secrets)."""
+    limit = min(limit, 200)
+    jobs = await storage.get_scan_jobs(limit=limit)
+    return {"jobs": jobs}
+
+
 @app.get("/baseline/refresh", dependencies=[Depends(_verify_token)])
 async def refresh_baseline() -> dict:
     await run_integrity_check(_raise_alert, seed_only=True)
     baseline = await storage.get_baseline()
     return {"status": "reseeded", "files": len(baseline)}
+
+
+# ── Windows companion heartbeat ──────────────────────────────────────────────
+
+_WINDOWS_HEARTBEAT_KEY = "windows_companion.last_heartbeat"
+_WINDOWS_HEARTBEAT_STALE_HOURS = 2
+
+
+@app.post("/heartbeat/windows", dependencies=[Depends(_verify_token)])
+async def windows_heartbeat() -> dict:
+    """Called by windows-scan.ps1 on each run to confirm the companion is alive."""
+    ts = datetime.utcnow().isoformat()
+    await storage.set_state(_WINDOWS_HEARTBEAT_KEY, ts)
+    return {"recorded": ts}
+
+
+@app.get("/heartbeat/windows")
+async def windows_heartbeat_status() -> dict:
+    """Dashboard-readable — no auth required (only exposes a timestamp)."""
+    val = await storage.get_state(_WINDOWS_HEARTBEAT_KEY)
+    if not val:
+        return {"status": "never", "last_heartbeat": None, "stale": True}
+    try:
+        last = datetime.fromisoformat(val)
+        stale = (datetime.utcnow() - last).total_seconds() > _WINDOWS_HEARTBEAT_STALE_HOURS * 3600
+        return {"status": "stale" if stale else "ok", "last_heartbeat": val, "stale": stale}
+    except ValueError:
+        return {"status": "error", "last_heartbeat": val, "stale": True}
 
 
 # ── Windows companion ingestion ───────────────────────────────────────────────
@@ -402,6 +615,21 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   .windows-note{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;margin-bottom:28px;color:var(--muted);font-size:13px;line-height:1.7}
   .windows-note code{background:var(--surface2);padding:1px 5px;border-radius:4px;font-size:11px;color:#c9d1d9;font-family:monospace}
   .windows-note pre{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-size:11px;color:#c9d1d9;font-family:monospace;overflow-x:auto;margin-top:8px;line-height:1.6}
+  /* Trend badge */
+  .trend{font-size:11px;color:var(--muted);margin-top:4px}
+  .trend .up{color:var(--critical)}
+  .trend .ok{color:var(--green)}
+  /* Suppress button */
+  .sup-btn{background:none;border:1px solid var(--border);border-radius:4px;color:var(--muted);cursor:pointer;font-size:11px;padding:2px 6px;line-height:1;transition:all .15s;margin-left:4px}
+  .sup-btn:hover{border-color:var(--medium);color:var(--medium);background:rgba(210,153,34,.1)}
+  /* Mini bar chart in scan tiles */
+  .mini-bars{display:flex;align-items:flex-end;gap:2px;height:28px;margin-top:6px}
+  .mini-bar{flex:1;min-width:4px;border-radius:2px 2px 0 0;background:var(--accent);opacity:.6;transition:opacity .2s}
+  .mini-bar:hover{opacity:1}
+  .mini-bar-wrap{position:relative;display:flex;flex-direction:column;align-items:center;flex:1}
+  .mini-bar-label{font-size:8px;color:var(--muted);margin-top:2px;white-space:nowrap}
+  /* History detail loading */
+  .detail-loading{color:var(--muted);font-size:12px;font-style:italic}
 </style>
 </head>
 <body>
@@ -432,9 +660,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <!-- Summary cards -->
   <div class="cards" id="cards">
     <div class="card"><div class="num" id="c-unacked">—</div><div class="lbl">Unacknowledged</div></div>
-    <div class="card red"><div class="num" id="c-critical">—</div><div class="lbl">Critical</div></div>
-    <div class="card orange"><div class="num" id="c-high">—</div><div class="lbl">High</div></div>
-    <div class="card green"><div class="num" id="c-uptime">—</div><div class="lbl">Uptime (hrs)</div></div>
+    <div class="card red"><div class="num" id="c-critical">—</div><div class="lbl">Critical</div><div class="trend" id="t-critical"></div></div>
+    <div class="card orange"><div class="num" id="c-high">—</div><div class="lbl">High</div><div class="trend" id="t-high"></div></div>
+    <div class="card green"><div class="num" id="c-uptime">—</div><div class="lbl">Uptime (hrs)</div><div class="trend" id="t-windows"></div></div>
   </div>
 
   <!-- Scan status -->
@@ -459,15 +687,50 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <option value="process">Process</option>
       <option value="claude_audit">Claude Audit</option>
       <option value="yara">YARA</option>
+      <option value="persistence">Persistence</option>
+      <option value="auth">Auth</option>
     </select>
+    <button class="btn" onclick="suppressSelected()" title="Suppress selected for 24h">⏸ Suppress 24h</button>
     <button class="btn" onclick="ackAll()" title="Acknowledge all visible alerts">✓ Ack All</button>
   </div>
 
   <div class="alert-wrap" id="unacked-table"></div>
 
   <!-- Recent history -->
-  <h2>Recent History <span class="count" id="history-count">0</span></h2>
+  <div class="controls" style="margin-bottom:10px">
+    <h2 style="margin:0">Recent History <span class="count" id="history-count">0</span></h2>
+    <div class="spacer"></div>
+    <input type="text" id="history-search" placeholder="Search title or detail…"
+      style="background:var(--surface);border:1px solid var(--border);color:var(--text);padding:5px 10px;border-radius:6px;font-size:12px;width:200px"
+      oninput="onHistorySearch()" />
+    <select id="history-filter-sev" onchange="fetchHistory()">
+      <option value="">All severities</option>
+      <option value="critical">Critical</option>
+      <option value="high">High</option>
+      <option value="medium">Medium</option>
+      <option value="low">Low</option>
+    </select>
+    <select id="history-filter-cat" onchange="fetchHistory()">
+      <option value="">All categories</option>
+      <option value="integrity">Integrity</option>
+      <option value="secret">Secret</option>
+      <option value="process">Process</option>
+      <option value="claude_audit">Claude Audit</option>
+      <option value="yara">YARA</option>
+    </select>
+  </div>
+  <div id="history-table-wrap">
   <div class="alert-wrap" id="history-table"></div>
+  <div style="text-align:center;margin-top:10px;margin-bottom:28px" id="history-more-wrap">
+    <button class="btn" id="history-more-btn" onclick="loadMoreHistory()" style="display:none">Load More</button>
+  </div>
+
+  <!-- Maintenance -->
+  <div class="controls" style="margin-bottom:28px">
+    <h2 style="margin:0">Maintenance</h2>
+    <div class="spacer"></div>
+    <button class="btn" onclick="runPurge()" id="purge-btn" title="Delete acknowledged alerts older than 30 days">🗑 Purge Old Alerts</button>
+  </div>
 
   <!-- Windows section -->
   <h2>Windows Host</h2>
@@ -478,7 +741,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     then POSTs findings here. Windows alerts appear in the Active Alerts table above tagged
     <span class="badge cat">[Windows]</span>.<br><br>
     To import the scheduled task (run once from Windows PowerShell):<br>
-    <pre>schtasks /Create /XML "\\\\wsl$\\kali-linux\\mnt\\c\\Users\\dfaridhtu\\projects\\host-sentry\\windows-scan-task.xml" /TN "host-sentry-windows-scan"</pre>
+    <pre>schtasks /Create /XML "C:\\Users\\dfaridhtu\\projects\\host-sentry\\windows-scan-task.xml" /TN "host-sentry-windows-scan"</pre>
     To run manually from Windows PowerShell:<br>
     <pre>powershell.exe -ExecutionPolicy Bypass -File "C:\\Users\\dfaridhtu\\projects\\host-sentry\\scripts\\windows-scan.ps1"</pre>
   </div>
@@ -487,22 +750,30 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
 let _data = null;
+let _dailyCounts = null;
 
 const SCAN_LABELS = {
   integrity: 'Integrity',
   secret_scan: 'Secrets',
   process_check: 'Process',
   claude_audit: 'Claude Audit',
-  yara_scan: 'YARA'
+  yara_scan: 'YARA',
+  persistence_check: 'Persistence',
+  auth_monitor: 'Auth'
 };
 
 async function poll() {
   try {
-    const r = await fetch('/dashboard-data');
+    const [r, r2] = await Promise.all([
+      fetch('/dashboard-data'),
+      fetch('/alerts/daily-counts?days=7'),
+    ]);
     if (!r.ok) throw new Error(r.status);
     _data = await r.json();
-    document.getElementById('dot').className = 'status-dot';
-    document.getElementById('status-text').textContent = 'running';
+    if (r2.ok) _dailyCounts = await r2.json();
+    const degraded = _data.status === 'degraded';
+    document.getElementById('dot').className = 'status-dot' + (degraded ? ' dead' : '');
+    document.getElementById('status-text').textContent = degraded ? 'degraded — ' + (_data.overdue_jobs||[]).join(', ') : 'running';
     document.getElementById('last-update').textContent = 'Last update: ' + new Date().toLocaleTimeString();
     updateCards();
     updateScans();
@@ -524,11 +795,63 @@ function updateCards() {
   // Colour unacked card
   const card = document.getElementById('c-unacked').parentElement;
   card.className = 'card' + (d.unacknowledged_alerts > 0 ? ' red' : ' green');
+  // Trend badges (24h counts)
+  const t = d.trend_24h || {};
+  const showTrend = (elId, sev) => {
+    const n = t[sev] || 0;
+    const el = document.getElementById(elId);
+    if (!el) return;
+    el.innerHTML = n > 0
+      ? `<span class="up">+${n} in 24h</span>`
+      : `<span class="ok">None in 24h</span>`;
+  };
+  showTrend('t-critical', 'critical');
+  showTrend('t-high', 'high');
+  // Windows heartbeat in uptime card
+  const hb = d.windows_heartbeat || {};
+  const twEl = document.getElementById('t-windows');
+  if (twEl) {
+    if (hb.status === 'ok') twEl.innerHTML = '<span class="ok">Win companion OK</span>';
+    else if (hb.status === 'never') twEl.innerHTML = '<span class="up">Win companion: never</span>';
+    else twEl.innerHTML = '<span class="up">Win companion stale</span>';
+  }
+}
+
+function buildMiniChart(categoryKey) {
+  if (!_dailyCounts) return '';
+  const daily = _dailyCounts.daily || [];
+  // Get last 7 days date strings
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 86400000);
+    days.push(d.toISOString().slice(0, 10));
+  }
+  // Map category keys to alert category values
+  const catMap = {
+    integrity: 'integrity', secret_scan: 'secret', process_check: 'process',
+    claude_audit: 'claude_audit', yara_scan: 'yara',
+    persistence_check: 'process', auth_monitor: 'process',
+  };
+  const cat = catMap[categoryKey] || categoryKey;
+  const counts = days.map(day => {
+    const row = daily.find(r => r.date === day && r.category === cat);
+    return row ? row.count : 0;
+  });
+  const maxCount = Math.max(...counts, 1);
+  const bars = counts.map((c, i) => {
+    const h = Math.max(3, Math.round((c / maxCount) * 24));
+    const dayShort = days[i].slice(5); // MM-DD
+    const col = c === 0 ? 'var(--border)' : 'var(--accent)';
+    return `<div class="mini-bar-wrap" title="${dayShort}: ${c}"><div class="mini-bar" style="height:${h}px;background:${col}"></div><div class="mini-bar-label">${dayShort.slice(3)}</div></div>`;
+  }).join('');
+  return `<div class="mini-bars">${bars}</div>`;
 }
 
 function updateScans() {
   const lr = _data.last_runs || {};
   const intervals = _data.scan_intervals || {};
+  const nrt = _data.next_run_times || {};
+  const overdue = _data.overdue_jobs || [];
   const html = Object.entries(SCAN_LABELS).map(([key, label]) => {
     const ts = lr[key];
     const interval = intervals[key] || 3600;
@@ -536,19 +859,26 @@ function updateScans() {
     if (!ts) {
       badge = '<span class="badge never">Not yet run</span>';
       timeStr = '—';
-      nextStr = 'Scheduled';
+      const nrtTs = nrt[key];
+      if (nrtTs) {
+        const secUntil = Math.max(0, (new Date(nrtTs) - Date.now()) / 1000);
+        nextStr = 'Next in ~' + (secUntil < 60 ? Math.round(secUntil) + 's' : Math.round(secUntil/60) + 'm');
+      } else {
+        nextStr = 'Scheduled';
+      }
     } else {
       const dt = new Date(ts + 'Z');
       const age = (Date.now() - dt) / 1000;
-      const overdue = age > interval * 1.5;
-      badge = overdue
+      const isOverdue = overdue.includes(key);
+      badge = isOverdue
         ? '<span class="badge overdue">Overdue</span>'
         : '<span class="badge ok">OK</span>';
-      timeStr = dt.toLocaleTimeString();
+      timeStr = dt.toLocaleString();
       const nextSec = Math.max(0, interval - age);
       nextStr = 'Next in ~' + (nextSec < 60 ? Math.round(nextSec) + 's' : Math.round(nextSec/60) + 'm');
     }
-    return `<div class="scan"><div class="scan-name">${label} ${badge}</div><div class="scan-time">${timeStr}</div><div class="scan-next">${nextStr} (every ${Math.round(interval/60)}m)</div></div>`;
+    const chart = buildMiniChart(key);
+    return `<div class="scan"><div class="scan-name">${label} ${badge}</div><div class="scan-time">${timeStr}</div><div class="scan-next">${nextStr} (every ${Math.round(interval/60)}m)</div>${chart}</div>`;
   }).join('');
   document.getElementById('scans').innerHTML = html;
 }
@@ -567,44 +897,116 @@ function render() {
     ? '<div class="empty"><div class="icon">✓</div>No active alerts</div>'
     : renderAlertTable(unacked, false);
 
-  const history = (_data.recent_all || []).filter(a =>
-    (!sevFilter || a.severity === sevFilter)
-  );
-  document.getElementById('history-count').textContent = history.length;
-  document.getElementById('history-table').innerHTML = history.length === 0
-    ? '<div class="empty">No recent alerts</div>'
-    : renderAlertTable(history, true);
+  // Only render history from poll data if no active search/filter
+  const searchActive = document.getElementById('history-search').value.trim() ||
+    document.getElementById('history-filter-sev').value ||
+    document.getElementById('history-filter-cat').value;
+  if (!searchActive) {
+    const history = _data.recent_all || [];
+    document.getElementById('history-count').textContent = history.length;
+    document.getElementById('history-table').innerHTML = history.length === 0
+      ? '<div class="empty">No recent alerts</div>'
+      : renderAlertTable(history, true);
+    document.getElementById('history-more-btn').style.display = 'inline-block';
+  }
+}
+
+let _historyLimit = 50;
+let _historyDebounce = null;
+
+function onHistorySearch() {
+  clearTimeout(_historyDebounce);
+  _historyLimit = 50;
+  _historyDebounce = setTimeout(fetchHistory, 300);
+}
+
+async function fetchHistory() {
+  const search = document.getElementById('history-search').value.trim();
+  const sev = document.getElementById('history-filter-sev').value;
+  const cat = document.getElementById('history-filter-cat').value;
+
+  const params = new URLSearchParams({ limit: _historyLimit });
+  if (search) params.set('search', search);
+  if (sev) params.set('severity', sev);
+  if (cat) params.set('category', cat);
+
+  try {
+    const r = await fetch('/history?' + params.toString());
+    const data = await r.json();
+    const alerts = data.alerts || [];
+    document.getElementById('history-count').textContent = alerts.length + (alerts.length < data.total_alerts ? '+' : '');
+    document.getElementById('history-table').innerHTML = alerts.length === 0
+      ? '<div class="empty">No matching alerts</div>'
+      : renderAlertTable(alerts, true);
+    const moreBtn = document.getElementById('history-more-btn');
+    moreBtn.style.display = alerts.length >= _historyLimit ? 'inline-block' : 'none';
+  } catch(e) { console.error('History fetch failed:', e); }
+}
+
+function loadMoreHistory() {
+  _historyLimit += 50;
+  fetchHistory();
+}
+
+function buildAiBlock(a) {
+  if (!a.ai_reasoning) return '';
+  const lines = a.ai_reasoning.replace(/</g,'&lt;');
+  const isChain = a.ai_reasoning.includes('Chain:');
+  return `<div style="margin-top:8px;padding:8px 10px;background:var(--surface2);border-left:3px solid ${isChain ? 'var(--critical)' : 'var(--accent)'};border-radius:0 4px 4px 0;font-size:12px;color:var(--muted);white-space:pre-wrap">`
+    + `<span style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:${isChain ? 'var(--critical)' : 'var(--accent)'}">AI Triage${isChain ? ' ⚠ Chain Detected' : ''}</span>\n`
+    + lines + `</div>`;
+}
+
+// For history rows: lazy-fetch detail on first expand
+async function toggleHistoryRow(id, el) {
+  el.classList.toggle('open');
+  if (!el.classList.contains('open')) return;
+  const detailEl = el.querySelector('.alert-detail');
+  if (detailEl && detailEl.dataset.loaded) return;
+  if (detailEl) {
+    detailEl.innerHTML = '<span class="detail-loading">Loading…</span>';
+    try {
+      const r = await fetch('/alerts/' + id);
+      if (!r.ok) { detailEl.textContent = 'Failed to load detail.'; return; }
+      const a = await r.json();
+      const detail = a.detail ? a.detail.replace(/</g,'&lt;') : '';
+      detailEl.innerHTML = detail + buildAiBlock(a);
+      detailEl.dataset.loaded = '1';
+    } catch(e) { detailEl.textContent = 'Error loading detail.'; }
+  }
 }
 
 function renderAlertTable(alerts, isHistory) {
   const rows = alerts.map(a => {
     const ts = new Date(a.ts + 'Z').toLocaleString();
-    const detail = a.detail ? a.detail.replace(/</g,'&lt;') : '';
     const ackClass = (isHistory && a.acknowledged) ? ' acked' : '';
+    const suppressed = a.suppressed_until && new Date(a.suppressed_until + 'Z') > new Date();
     const ai = a.ai_classification ? `<br><em style="color:var(--accent);font-size:11px">AI: ${a.ai_classification}</em>` : '';
+    const supNote = suppressed ? `<br><em style="color:var(--medium);font-size:10px">suppressed until ${new Date(a.suppressed_until+'Z').toLocaleTimeString()}</em>` : '';
 
-    // AI reasoning section (shown in expanded row, includes chain if present)
-    let aiBlock = '';
-    if (a.ai_reasoning) {
-      const lines = a.ai_reasoning.replace(/</g,'&lt;');
-      const isChain = a.ai_reasoning.includes('Chain:');
-      aiBlock = `<div style="margin-top:8px;padding:8px 10px;background:var(--surface2);border-left:3px solid ${isChain ? 'var(--critical)' : 'var(--accent)'};border-radius:0 4px 4px 0;font-size:12px;color:var(--muted);white-space:pre-wrap">`
-        + `<span style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:${isChain ? 'var(--critical)' : 'var(--accent)'}">AI Triage${isChain ? ' ⚠ Chain Detected' : ''}</span>\n`
-        + lines + `</div>`;
+    let detailContent, clickHandler;
+    if (isHistory) {
+      // History: detail lazy-loaded on expand
+      detailContent = '';
+      clickHandler = `onclick="toggleHistoryRow(${a.id}, this)"`;
+    } else {
+      const detail = a.detail ? a.detail.replace(/</g,'&lt;') : '';
+      detailContent = detail + buildAiBlock(a);
+      clickHandler = `onclick="this.classList.toggle('open')"`;
     }
 
     const ackBtn = !isHistory
-      ? `<button class="ack-btn" onclick="event.stopPropagation();ackAlert(${a.id})" title="Acknowledge">✓</button>`
+      ? `<button class="ack-btn" onclick="event.stopPropagation();ackAlert(${a.id})" title="Acknowledge">✓</button><button class="sup-btn" onclick="event.stopPropagation();suppressAlert(${a.id})" title="Suppress 24h">⏸</button>`
       : `<span></span>`;
 
-    return `<div class="alert-row${ackClass}" id="row-${a.id}" onclick="this.classList.toggle('open')">
+    return `<div class="alert-row${ackClass}" id="row-${a.id}" ${clickHandler}>
       <span class="alert-ts">${ts.split(',')[1]?.trim() || ts}</span>
       <span><span class="badge ${a.severity}">${a.severity}</span></span>
       <span><span class="badge cat">${a.category}</span></span>
-      <span class="alert-title">${a.title}${ai}</span>
+      <span class="alert-title">${a.title}${ai}${supNote}</span>
       <span class="alert-ts">${ts.split(',')[0]}</span>
       ${ackBtn}
-      <div class="alert-detail">${detail}${aiBlock}</div>
+      <div class="alert-detail">${detailContent}</div>
     </div>`;
   });
   return `<div class="alert-row header"><span>Time</span><span>Severity</span><span>Category</span><span>Title</span><span>Date</span><span></span></div>${rows.join('')}`;
@@ -652,16 +1054,75 @@ async function ackAlert(id) {
   } catch(e) { console.error('Ack failed:', e); }
 }
 
+async function suppressAlert(id) {
+  const key = getKey();
+  if (!key) { showKeyModal(); return; }
+  try {
+    const r = await fetch('/alerts/suppress', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ alert_ids: [id], hours: 24 })
+    });
+    if (r.status === 401) { alert('API key incorrect — click 🔑 to update it.'); return; }
+    const row = document.getElementById('row-' + id);
+    if (row) row.remove();
+    const cur = parseInt(document.getElementById('unacked-count').textContent) || 0;
+    if (cur > 0) document.getElementById('unacked-count').textContent = cur - 1;
+  } catch(e) { console.error('Suppress failed:', e); }
+}
+
+async function suppressSelected() {
+  // Suppress all currently visible unacked alerts
+  const key = getKey();
+  if (!key) { showKeyModal(); return; }
+  const sevFilter = document.getElementById('filter-sev').value;
+  const catFilter = document.getElementById('filter-cat').value;
+  const visible = (_data?.unacked_alerts || []).filter(a =>
+    (!sevFilter || a.severity === sevFilter) &&
+    (!catFilter || a.category === catFilter)
+  );
+  if (!visible.length) return;
+  const ids = visible.map(a => a.id);
+  try {
+    const r = await fetch('/alerts/suppress', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ alert_ids: ids, hours: 24 })
+    });
+    if (r.status === 401) { alert('API key incorrect — click 🔑 to update it.'); return; }
+    await poll();
+  } catch(e) { console.error('Suppress all failed:', e); }
+}
+
+async function runPurge() {
+  const key = getKey();
+  if (!key) { showKeyModal(); return; }
+  const btn = document.getElementById('purge-btn');
+  btn.disabled = true;
+  btn.textContent = '🗑 Purging…';
+  try {
+    const r = await fetch('/db/purge', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + key },
+    });
+    if (r.status === 401) { alert('API key incorrect — click 🔑 to update it.'); return; }
+    const data = await r.json();
+    btn.textContent = `🗑 Purged ${data.deleted} alerts`;
+    setTimeout(() => { btn.textContent = '🗑 Purge Old Alerts'; btn.disabled = false; }, 3000);
+  } catch(e) {
+    btn.textContent = '🗑 Purge failed';
+    setTimeout(() => { btn.textContent = '🗑 Purge Old Alerts'; btn.disabled = false; }, 3000);
+  }
+}
+
 async function ackAll() {
   const key = getKey();
   if (!key) { showKeyModal(); return; }
-  const ids = (_data?.unacked_alerts || []).map(a => a.id);
-  if (!ids.length) return;
+  if (!(_data?.unacknowledged_alerts > 0)) return;
   try {
-    const r = await fetch('/alerts/ack', {
+    const r = await fetch('/alerts/ack-all', {
       method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ alert_ids: ids })
+      headers: { 'Authorization': 'Bearer ' + key },
     });
     if (r.status === 401) { alert('API key incorrect — click 🔑 to update it.'); return; }
     await poll(); // full refresh

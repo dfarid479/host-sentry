@@ -23,6 +23,70 @@ _STATE_KEY_LISTENERS = "process_watcher.last_listeners"
 _STATE_KEY_OUTBOUND = "process_watcher.last_outbound"
 
 
+def _attribute_port(local_addr: str) -> str:
+    """
+    Return a human-readable 'PID (cmdline)' string for the process listening
+    on local_addr. Tries /proc first (fast, no extra tools), falls back to lsof.
+    Returns empty string if attribution fails.
+    """
+    # Extract port from addr like '0.0.0.0:8765' or '*:22'
+    m = re.search(r":(\d+)$", local_addr)
+    if not m:
+        return ""
+    port = m.group(1)
+
+    # Try lsof — most reliable
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", "-iTCP:" + port, "-sTCP:LISTEN", "-F", "pc"],
+            text=True, stderr=subprocess.DEVNULL, timeout=3,
+        )
+        pid = cmd = ""
+        for line in out.splitlines():
+            if line.startswith("p"):
+                pid = line[1:]
+            elif line.startswith("c"):
+                cmd = line[1:]
+        if pid and cmd:
+            return f"PID {pid} ({cmd})"
+    except Exception:
+        pass
+
+    # Fallback: scan /proc for sockets matching the port
+    try:
+        port_hex = format(int(port), "04X")
+        for proto_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(proto_file) as f:
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) < 10:
+                            continue
+                        local = parts[1]
+                        state = parts[3]
+                        inode = parts[9]
+                        if state != "0A":  # 0A = LISTEN
+                            continue
+                        if local.split(":")[-1] == port_hex:
+                            # Find pid owning this inode
+                            for pid_dir in Path("/proc").iterdir():
+                                if not pid_dir.name.isdigit():
+                                    continue
+                                try:
+                                    for fd in (pid_dir / "fd").iterdir():
+                                        if f"socket:[{inode}]" in str(fd.resolve()):
+                                            cmdline = (pid_dir / "cmdline").read_text().replace("\x00", " ").strip()
+                                            return f"PID {pid_dir.name} ({cmdline[:60]})"
+                                except (PermissionError, FileNotFoundError):
+                                    pass
+            except FileNotFoundError:
+                pass
+    except Exception:
+        pass
+
+    return ""
+
+
 def _parse_ss() -> Dict[str, List[Dict]]:
     """Run `ss -tulnp` and `ss -tan state established` and parse output."""
     listeners = []
@@ -115,7 +179,8 @@ async def run_process_check(
         local = listener["local"]
         if not _allowed_listener(local):
             if local not in prev_listener_addrs:
-                # New unexpected listener
+                # New unexpected listener — attribute the owning process
+                attribution = _attribute_port(local) or listener.get("process", "unknown")
                 alert = Alert(
                     severity=Severity.high,
                     category=AlertCategory.process,
@@ -123,11 +188,11 @@ async def run_process_check(
                     detail=(
                         f"Protocol: {listener['netid']}\n"
                         f"Address: {local}\n"
-                        f"Process: {listener['process']}\n"
+                        f"Owning process: {attribution}\n"
                         "Service is bound to an interface outside the allowed list "
                         "(expected: 127.0.0.1 or 10.255.255.254)."
                     ),
-                    raw=listener,
+                    raw={**listener, "attribution": attribution},
                 )
                 await raise_alert(alert)
                 alerts_raised += 1

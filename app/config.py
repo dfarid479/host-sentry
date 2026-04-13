@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     # ── API ──────────────────────────────────────────────────────────────────
     api_secret_key: str = "change-me-before-first-run"
-    host: str = "127.0.0.1"
+    host: str = "0.0.0.0"
     port: int = 8765
 
     # ── Paths to watch ───────────────────────────────────────────────────────
@@ -124,9 +124,13 @@ class Settings(BaseSettings):
     process_check_interval_seconds: int = 3600   # 1 hour
     claude_audit_interval_seconds: int = 1800    # 30 min
     yara_scan_interval_seconds: int = 86400      # 24 hours (nightly)
+    persistence_check_interval_seconds: int = 3600  # 1 hour
+    auth_monitor_interval_seconds: int = 900        # 15 min
 
     # ── Database ─────────────────────────────────────────────────────────────
     db_path: str = "data/host-sentry.db"
+    # Acknowledged alerts older than this many days are purged by the weekly job
+    alert_retention_days: int = 30
 
     def watch_path_list(self) -> List[Path]:
         return [Path(p.strip()).expanduser() for p in self.watch_paths.split(":") if p.strip()]

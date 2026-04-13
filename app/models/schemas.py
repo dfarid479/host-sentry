@@ -23,6 +23,8 @@ class AlertCategory(str, Enum):
     yara = "yara"
     ai_triage = "ai_triage"
     system = "system"
+    persistence = "persistence"
+    auth = "auth"
 
 
 class Alert(BaseModel):
@@ -37,6 +39,7 @@ class Alert(BaseModel):
     ai_classification: Optional[str] = None
     ai_reasoning: Optional[str] = None
     acknowledged: bool = False
+    suppressed_until: Optional[datetime] = None
 
 
 class IntegrityRecord(BaseModel):
@@ -79,6 +82,7 @@ class HealthResponse(BaseModel):
     last_yara_scan: Optional[datetime]
     total_alerts: int
     unacknowledged_alerts: int
+    overdue_jobs: List[str] = Field(default_factory=list)
 
 
 class ScanRequest(BaseModel):
@@ -87,3 +91,8 @@ class ScanRequest(BaseModel):
 
 class AlertAckRequest(BaseModel):
     alert_ids: List[int]
+
+
+class AlertSuppressRequest(BaseModel):
+    alert_ids: List[int]
+    hours: int = 24

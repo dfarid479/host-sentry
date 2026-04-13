@@ -27,7 +27,7 @@ function Add-Finding {
     $findings.Add(@{ severity = $severity; title = $title; detail = $detail })
 }
 
-# ── 1. Windows Defender ───────────────────────────────────────────────────────
+# ---- 1. Windows Defender -------------------------------------------------------
 try {
     $mp = Get-MpComputerStatus -ErrorAction Stop
     if (-not $mp.RealTimeProtectionEnabled) {
@@ -55,19 +55,17 @@ try {
     Add-Finding "info" "Defender status unavailable" "Error: $_"
 }
 
-# ── 2. Listening ports (unexpected) ───────────────────────────────────────────
+# ---- 2. Listening ports (unexpected) -------------------------------------------
 $allowedPorts   = @(80, 443, 8765, 8000, 8002, 9000, 3306, 5432, 22, 3389, 135, 445, 139)
-$allowedAddrPfx = @("127.", "::1", "0.0.0.0")   # 0.0.0.0 on Windows is common — flag only unknown ports
+$allowedAddrPfx = @("127.", "::1", "0.0.0.0")
 
 try {
     $listeners = Get-NetTCPConnection -State Listen -ErrorAction Stop
     foreach ($l in $listeners) {
         $port = $l.LocalPort
         $addr = $l.LocalAddress
-        # Skip well-known system ports
         if ($port -lt 1024) { continue }
         if ($port -in $allowedPorts) { continue }
-        # Skip localhost and loopback
         if ($addr -eq "127.0.0.1" -or $addr -eq "::1") { continue }
 
         try { $proc = Get-Process -Id $l.OwningProcess -ErrorAction Stop; $procName = $proc.ProcessName }
@@ -80,23 +78,21 @@ try {
     Add-Finding "info" "Could not enumerate listeners" "Error: $_"
 }
 
-# ── 3. Scheduled tasks (suspicious) ───────────────────────────────────────────
-$suspiciousTaskPaths = @('\Microsoft\Windows\PowerShell\', '\', '\Microsoft\Windows\DiskCleanup\')
-$knownGoodPatterns   = @('MicrosoftEdge', 'OneDrive', 'GoogleUpdate', 'Adobe', 'Teams',
-                          'Office', 'Windows Defender', 'Disk Cleanup', 'e2scrub',
-                          'host-sentry', 'klite', 'NvTmRepOnConnected')
+# ---- 3. Scheduled tasks (suspicious) -------------------------------------------
+$knownGoodPatterns = @('MicrosoftEdge', 'OneDrive', 'GoogleUpdate', 'Adobe', 'Teams',
+                        'Office', 'Windows Defender', 'Disk Cleanup', 'e2scrub',
+                        'host-sentry', 'klite', 'NvTmRepOnConnected',
+                        'SyncExternalDrive', 'Cellebrite', 'UFED')
 
 try {
     $tasks = Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.State -eq 'Ready' }
     foreach ($t in $tasks) {
-        # Skip known-good
         $known = $false
         foreach ($pat in $knownGoodPatterns) {
             if ($t.TaskName -like "*$pat*" -or $t.TaskPath -like "*$pat*") { $known = $true; break }
         }
         if ($known) { continue }
 
-        # Flag tasks in root or suspicious paths running scripts
         $action = $t.Actions | Select-Object -First 1
         $exe    = if ($action.Execute) { $action.Execute.ToLower() } else { "" }
         $args   = if ($action.Arguments) { $action.Arguments } else { "" }
@@ -113,7 +109,7 @@ try {
     Add-Finding "info" "Could not enumerate scheduled tasks" "Error: $_"
 }
 
-# ── 4. Startup programs ────────────────────────────────────────────────────────
+# ---- 4. Startup programs -------------------------------------------------------
 try {
     $startups = Get-CimInstance Win32_StartupCommand -ErrorAction Stop
     $suspStartupPatterns = @('temp', 'appdata\roaming\[a-z]{8,}\.exe', 'http', 'powershell.*-enc',
@@ -131,7 +127,7 @@ try {
     Add-Finding "info" "Could not enumerate startup items" "Error: $_"
 }
 
-# ── 5. Local admins ────────────────────────────────────────────────────────────
+# ---- 5. Local admins -----------------------------------------------------------
 $expectedAdmins = @("dfaridhtu", "Administrator")
 try {
     $admins = Get-LocalGroupMember Administrators -ErrorAction Stop
@@ -146,7 +142,7 @@ try {
     Add-Finding "info" "Could not enumerate local admins" "Error: $_"
 }
 
-# ── 6. Port proxy rules (WSL exposure to LAN) ─────────────────────────────────
+# ---- 6. Port proxy rules (WSL exposure to LAN) ---------------------------------
 try {
     $proxies = netsh.exe interface portproxy show all 2>$null
     if ($proxies -match '172\.18\.|172\.17\.|10\.0\.') {
@@ -155,18 +151,29 @@ try {
     }
 } catch {}
 
-# ── 7. WSL config ─────────────────────────────────────────────────────────────
+# ---- 7. WSL config -------------------------------------------------------------
 $wslConfig = "$env:USERPROFILE\.wslconfig"
 if (Test-Path $wslConfig) {
     $cfg = Get-Content $wslConfig -Raw
-    # Flag if networkingMode=bridged (exposes WSL directly to LAN)
     if ($cfg -match 'networkingMode\s*=\s*bridged') {
         Add-Finding "medium" "WSL networkingMode=bridged (LAN exposure)" `
-            "WSL is in bridged network mode — WSL services are directly accessible on your LAN.`n$wslConfig"
+            "WSL is in bridged network mode - WSL services are directly accessible on your LAN.`n$wslConfig"
     }
 }
 
-# ── POST to host-sentry ───────────────────────────────────────────────────────
+# ---- Heartbeat -----------------------------------------------------------------
+try {
+    Invoke-RestMethod -Uri "$($API_URL -replace '/windows-scan$', '/heartbeat/windows')" `
+        -Method POST `
+        -Headers @{ Authorization = "Bearer $API_KEY"; "Content-Type" = "application/json" } `
+        -Body "{}" `
+        -TimeoutSec 5 `
+        -ErrorAction Stop | Out-Null
+} catch {
+    Write-Warning "host-sentry heartbeat failed: $_"
+}
+
+# ---- POST to host-sentry -------------------------------------------------------
 if ($findings.Count -eq 0) {
     Write-Host "host-sentry windows-scan: no findings" -ForegroundColor Green
     exit 0
@@ -186,5 +193,5 @@ try {
     # Write to a local fallback file if API unreachable
     $fallback = "$env:USERPROFILE\host-sentry-windows-fallback.json"
     $payload | Out-File $fallback -Encoding UTF8 -Force
-    Write-Warning "host-sentry API unreachable — findings saved to $fallback"
+    Write-Warning "host-sentry API unreachable - findings saved to $fallback"
 }
